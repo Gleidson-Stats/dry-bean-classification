@@ -1,0 +1,392 @@
+---
+title: "Classificação de Variedades de Feijão a partir de Características Morfológicas"
+subtitle: "Análise Discriminante Linear aplicada ao *Dry Bean Dataset*"
+author: "Gleidson Soares"
+date: last-modified
+date-format: "DD/MM/YYYY"
+lang: pt-BR
+description: "Classificação supervisionada de 7 variedades de feijão com Análise Discriminante Linear em R, comparada a uma árvore de decisão."
+format:
+  html:
+    theme: [flatly, estilo.scss]
+    toc: true
+    toc-title: "Nesta página"
+    toc-location: left
+    code-fold: true
+    code-summary: "Mostrar código"
+    code-tools: true
+    embed-resources: false
+    fig-align: center
+    fig-dpi: 150
+    df-print: kable
+    other-links:
+      - text: "Código no GitHub"
+        href: "https://github.com/Gleidson-Stats/dry-bean-classification"
+        icon: github
+      - text: "G Soares Analytics"
+        href: "https://gleidson-stats.github.io"
+        icon: globe
+execute:
+  echo: true
+  message: false
+  warning: false
+---
+
+```{r}
+#| label: setup
+#| include: false
+
+suppressMessages({
+  library(MASS)      # lda(): modelo de Análise Discriminante Linear
+  library(caret)     # partição estratificada e confusionMatrix()
+  library(rpart)     # árvore de decisão (modelo de comparação)
+  library(pROC)      # curvas ROC um-contra-todos
+  library(ggplot2)
+  library(patchwork)
+  library(corrplot)
+  library(knitr)
+})
+source("R/dados.R")
+
+pct <- function(x, d = 1) gsub(".", ",", sprintf(paste0("%.", d, "f%%"), 100 * x), fixed = TRUE)
+num <- function(x, d = 3) format(round(x, d), nsmall = d, decimal.mark = ",")
+milhar <- function(x) format(x, big.mark = ".", decimal.mark = ",")
+
+set.seed(123)
+```
+
+```{r}
+#| label: modelagem
+#| include: false
+
+dados   <- carregar_dados()
+n.obs   <- nrow(dados)
+n.var   <- ncol(dados) - 1
+classes <- levels(dados$Class)
+k.class <- length(classes)
+
+# Correlação entre as 16 variáveis originais
+vars.originais <- setdiff(colnames(dados), "Class")
+cor.mat <- cor(dados[, vars.originais])
+
+# Subconjunto sem redundâncias: de cada par com |r| > 0,95 mantém-se
+# uma única variável representante.
+vars <- c("MajorAxisLength", "MinorAxisLength", "Eccentricity", "Extent",
+          "Solidity", "roundness", "ShapeFactor1", "ShapeFactor2", "ShapeFactor4")
+n.removidas <- length(vars.originais) - length(vars)
+cor.max <- max(abs(cor.mat[vars, vars][upper.tri(diag(length(vars)))]))
+
+# Holdout estratificado 70/30 (preserva a proporção de cada variedade)
+idx    <- createDataPartition(dados$Class, p = 0.7, list = FALSE)
+treino <- dados[idx, ]
+teste  <- dados[-idx, ]
+
+# Padronização (z-score) com média e desvio do treino, evitando vazamento
+padronizar <- function(df, v, ref) {
+  m <- colMeans(ref[, v]); s <- apply(ref[, v], 2, sd)
+  df[, v] <- sweep(sweep(df[, v], 2, m), 2, s, "/")
+  df
+}
+treino.p <- padronizar(treino[, c(vars, "Class")], vars, treino)
+teste.p  <- padronizar(teste[, c(vars, "Class")], vars, treino)
+
+# Modelo proposto: LDA com 9 variáveis
+modelo <- lda(Class ~ ., data = treino.p)
+pred   <- predict(modelo, newdata = teste.p)
+cm     <- confusionMatrix(pred$class, teste.p$Class)
+acuracia <- unname(cm$overall["Accuracy"])
+kappa    <- unname(cm$overall["Kappa"])
+
+# Linha de base: LDA com as 16 variáveis originais
+treino16 <- padronizar(treino, vars.originais, treino)
+teste16  <- padronizar(teste, vars.originais, treino)
+cm16 <- confusionMatrix(predict(lda(Class ~ ., data = treino16), teste16)$class,
+                        teste16$Class)
+acuracia16 <- unname(cm16$overall["Accuracy"])
+
+# Curvas ROC um-contra-todos a partir das probabilidades posteriores
+rocs <- lapply(classes, function(cl)
+  roc(as.numeric(teste.p$Class == cl), pred$posterior[, cl], quiet = TRUE))
+names(rocs) <- classes
+aucs <- sapply(rocs, function(r) as.numeric(auc(r)))
+
+# Comparação: árvore de decisão (CART) nas mesmas 9 variáveis e partição
+arvore   <- rpart(Class ~ ., data = treino[, c(vars, "Class")], method = "class")
+cm.arv   <- confusionMatrix(predict(arvore, teste, type = "class"), teste$Class)
+acc.arv  <- unname(cm.arv$overall["Accuracy"])
+kap.arv  <- unname(cm.arv$overall["Kappa"])
+vars.arv <- unique(as.character(arvore$frame$var[arvore$frame$var != "<leaf>"]))
+folhas   <- sum(arvore$frame$var == "<leaf>")
+
+# Métricas por classe
+nome.classe <- function(x) sub("Class: ", "", x)
+sens.lda <- setNames(cm$byClass[, "Sensitivity"], nome.classe(rownames(cm$byClass)))
+sens.arv <- setNames(cm.arv$byClass[, "Sensitivity"], nome.classe(rownames(cm.arv$byClass)))
+espec.lda <- setNames(cm$byClass[, "Specificity"], nome.classe(rownames(cm$byClass)))
+
+# Pares de variedades mais confundidos (soma dos dois sentidos)
+conf <- cm$table + t(cm$table)
+pares <- which(upper.tri(conf), arr.ind = TRUE)
+pares <- data.frame(a = rownames(conf)[pares[, 1]], b = colnames(conf)[pares[, 2]],
+                    n = conf[pares])
+pares <- pares[order(-pares$n), ][1:3, ]
+fmt.par <- function(i) sprintf("`%s` e `%s` (%d grãos)", pares$a[i], pares$b[i], pares$n[i])
+
+melhor.classe <- names(which.max(sens.lda))
+pior.classe   <- names(which.min(sens.lda))
+```
+
+::: {.callout-note appearance="simple"}
+## Resumo em 30 segundos
+- **Problema:** identificar automaticamente a variedade de um grão de feijão a partir de medidas extraídas de imagens.
+- **Método:** Análise Discriminante Linear (LDA) com `r length(vars)` das `r n.var` variáveis, após remover as redundantes.
+- **Resultado:** **`r pct(acuracia)` de acurácia**, Kappa de `r num(kappa)` e AUC média de `r num(mean(aucs))` em `r milhar(nrow(teste))` grãos que o modelo nunca viu.
+- **Comparação:** o LDA superou uma árvore de decisão (`r pct(acc.arv)` de acurácia) e perdeu só `r gsub(".", ",", sprintf("%.1f", 100 * (acuracia16 - acuracia)), fixed = TRUE)` p.p. em relação ao modelo com todas as `r n.var` variáveis.
+:::
+
+## O problema
+
+A triagem de sementes por variedade ainda é feita visualmente por especialistas: é um
+processo lento, caro e sujeito a erro humano. O *Dry Bean Dataset* (Koklu & Ozkan, 2020)
+reúne imagens de **`r milhar(n.obs)` grãos** de `r k.class` variedades comerciais
+(`r paste(classes, collapse = ", ")`). Um sistema de visão computacional segmentou cada
+grão e extraiu `r n.var` medidas de tamanho e forma, como área, perímetro, eixos,
+excentricidade, solidez, arredondamento e quatro fatores de forma. Não há valores
+faltantes.
+
+**Objetivos:**
+
+1. Verificar que acurácia um modelo **simples e interpretável** alcança.
+2. Verificar se é possível **reduzir o número de medidas** sem perder desempenho, já que
+   várias delas são quase redundantes.
+
+::: {.callout-tip}
+## Onde isso se aplica além do feijão
+O mesmo fluxo (medidas numéricas → seleção de variáveis → classificador validado em
+dados novos) serve para **controle de qualidade em linha de produção**, **classificação
+de clientes ou produtos** e **diagnóstico a partir de exames**. Em todos esses casos,
+um modelo interpretável facilita explicar a decisão para quem vai usá-la.
+:::
+
+## Os dados
+
+As classes são **desbalanceadas**: `r names(which.min(table(dados$Class)))` representa
+apenas `r pct(min(prop.table(table(dados$Class))))` da amostra. Por isso a divisão entre
+treino e teste foi feita de forma estratificada, e o desempenho é medido também pelo
+Kappa, que desconta os acertos esperados por acaso.
+
+```{r}
+#| label: tbl-classes
+#| tbl-cap: "Distribuição das variedades de feijão."
+tab <- as.data.frame(table(dados$Class))
+tab$Percentual <- pct(tab$Freq / n.obs)
+tab$Freq <- milhar(tab$Freq)
+colnames(tab) <- c("Variedade", "Frequência", "Percentual")
+kable(tab, align = "lrr")
+```
+
+### Variáveis redundantes
+
+A matriz de correlação (@fig-correlacao) revela dois blocos de variáveis quase idênticas:
+
+- **tamanho:** `Area`, `Perimeter`, `ConvexArea` e `EquivDiameter`, com correlação de
+  até `r num(cor.mat["Area", "ConvexArea"], 2)` entre `Area` e `ConvexArea`;
+- **razão de forma:** `AspectRation`, `Eccentricity`, `Compactness` e `ShapeFactor3`.
+
+Manter todas no modelo acrescenta instabilidade numérica sem trazer informação nova.
+Foram removidas `r n.removidas` variáveis, restando `r length(vars)`, cuja maior
+correlação entre si é de `r num(cor.max, 2)` em módulo.
+
+```{r}
+#| label: fig-correlacao
+#| fig-cap: "Correlação entre as 16 variáveis morfológicas originais. Cores intensas indicam pares quase redundantes."
+#| fig-width: 7
+#| fig-height: 6
+corrplot(cor.mat, method = "color", type = "upper", tl.col = "black",
+         tl.cex = 0.7, tl.srt = 45, diag = FALSE)
+```
+
+```{r}
+#| label: fig-boxplots
+#| fig-cap: "Excentricidade e arredondamento por variedade: várias variedades já se separam visualmente."
+#| fig-width: 8
+#| fig-height: 3.5
+caixa <- function(v, rotulo) {
+  ggplot(dados, aes(x = Class, y = .data[[v]], fill = Class)) +
+    geom_boxplot(show.legend = FALSE, outlier.size = 0.4) +
+    theme_minimal(base_size = 10) +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+    labs(x = NULL, y = rotulo)
+}
+caixa("Eccentricity", "Excentricidade") + caixa("roundness", "Arredondamento")
+```
+
+## O modelo
+
+Os dados foram divididos em **treino (70%, `r milhar(nrow(treino))` grãos)** e **teste
+(30%, `r milhar(nrow(teste))` grãos)**, preservando a proporção de cada variedade. As
+variáveis foram padronizadas (z-score) usando apenas a média e o desvio-padrão do treino,
+para que nenhuma informação do teste vazasse para o ajuste.
+
+A **Análise Discriminante Linear** foi escolhida porque:
+
+- lida diretamente com várias classes e preditores contínuos;
+- produz fronteiras lineares **interpretáveis**, diferentemente de modelos caixa-preta;
+- tem custo computacional baixo e serve de referência sólida para modelos mais complexos.
+
+As probabilidades *a priori* seguem as frequências de cada variedade no treino.
+
+## Resultados
+
+```{r}
+#| label: fig-lda
+#| fig-cap: "Grãos do conjunto de teste projetados nos dois primeiros eixos discriminantes, coloridos pela variedade real."
+#| fig-width: 7
+#| fig-height: 4.5
+ld <- as.data.frame(pred$x[, 1:2])
+ld$Variedade <- teste.p$Class
+ggplot(ld, aes(LD1, LD2, color = Variedade)) +
+  geom_point(alpha = 0.5, size = 0.9) +
+  theme_minimal(base_size = 11) +
+  labs(x = "1º eixo discriminante (LD1)", y = "2º eixo discriminante (LD2)")
+```
+
+O modelo acertou **`r pct(acuracia)`** dos grãos do teste, com **Kappa de
+`r num(kappa)`**, concordância "quase perfeita" na escala de Landis & Koch (1977). Usando
+todas as `r n.var` variáveis, a acurácia seria de `r pct(acuracia16)`: a redução para
+`r length(vars)` medidas praticamente não custou desempenho.
+
+A variedade mais fácil foi **`r melhor.classe`** (sensibilidade de
+`r pct(sens.lda[melhor.classe])`) e a mais difícil, **`r pior.classe`**
+(`r pct(sens.lda[pior.classe])`). As principais confusões (@tbl-confusao) ocorreram entre
+`r fmt.par(1)`, `r fmt.par(2)` e `r fmt.par(3)`: pares de formato parecido, cujas nuvens
+de pontos se sobrepõem na @fig-lda.
+
+```{r}
+#| label: tbl-confusao
+#| tbl-cap: "Matriz de confusão no conjunto de teste (linhas: predito; colunas: observado)."
+kable(as.data.frame.matrix(cm$table), align = "r")
+```
+
+```{r}
+#| label: tbl-metricas
+#| tbl-cap: "Desempenho por variedade no conjunto de teste."
+met <- data.frame(
+  Variedade = names(sens.lda),
+  Sensibilidade = pct(sens.lda),
+  Especificidade = pct(espec.lda),
+  AUC = num(aucs[names(sens.lda)])
+)
+kable(met, align = "lrrr", row.names = FALSE)
+```
+
+```{r}
+#| label: fig-roc
+#| fig-cap: "Curvas ROC um-contra-todos de cada variedade, a partir das probabilidades do LDA."
+#| fig-width: 7
+#| fig-height: 4.5
+roc.df <- do.call(rbind, lapply(classes, function(cl) {
+  r <- rocs[[cl]]
+  data.frame(fpr = 1 - r$specificities, tpr = r$sensitivities,
+             Variedade = sprintf("%s (AUC = %s)", cl, num(aucs[cl])))
+}))
+ggplot(roc.df, aes(fpr, tpr, color = Variedade)) +
+  geom_abline(linetype = "dashed", color = "grey60") +
+  geom_line(linewidth = 0.7) +
+  coord_equal() +
+  theme_minimal(base_size = 11) +
+  labs(x = "1 − especificidade", y = "Sensibilidade")
+```
+
+## Comparação com uma árvore de decisão
+
+Para checar se fronteiras não lineares ajudariam, ajustou-se uma **árvore de decisão**
+(CART, `rpart`) com **as mesmas `r length(vars)` variáveis e a mesma divisão
+treino/teste**. A árvore não precisa de padronização.
+
+```{r}
+#| label: tbl-comparacao
+#| tbl-cap: "Desempenho global dos modelos no conjunto de teste."
+comp <- data.frame(
+  c("LDA (9 variáveis)", "LDA (16 variáveis)", "Árvore de decisão (9 variáveis)"),
+  pct(c(acuracia, acuracia16, acc.arv)),
+  num(c(kappa, unname(cm16$overall["Kappa"]), kap.arv))
+)
+kable(comp, col.names = c("Modelo", "Acurácia", "Kappa"), align = "lrr")
+```
+
+```{r}
+#| label: tbl-sens-modelos
+#| tbl-cap: "Sensibilidade por variedade: LDA x árvore de decisão."
+s <- data.frame(names(sens.lda), pct(sens.lda), pct(sens.arv[names(sens.lda)]))
+kable(s, col.names = c("Variedade", "LDA", "Árvore"), align = "lrr", row.names = FALSE)
+```
+
+```{r}
+#| include: false
+ganha.arv <- names(which(sens.arv[names(sens.lda)] > sens.lda))
+codigo <- function(x) paste0("`", x, "`", collapse = ", ")
+frase.arv <- if (length(ganha.arv) > 0) {
+  paste0("A árvore só se saiu melhor em ", codigo(ganha.arv), ".")
+} else {
+  "A árvore não superou o LDA em nenhuma variedade."
+}
+lista.vars.arv <- codigo(vars.arv)
+```
+
+O LDA foi `r if (acuracia > acc.arv) "superior" else "inferior"` no geral
+(`r pct(acuracia)` contra `r pct(acc.arv)`).
+`r frase.arv`
+A árvore usa apenas `r length(vars.arv)` variáveis (`r lista.vars.arv`) em
+`r folhas` folhas. A vantagem dela é que vira um conjunto de regras do tipo "se… então…",
+fácil de explicar a quem não é estatístico.
+
+```{r}
+#| label: fig-arvore
+#| fig-cap: "Árvore de decisão ajustada. Cada folha indica a variedade predita."
+#| fig-width: 9
+#| fig-height: 5
+plot(arvore, uniform = TRUE, margin = 0.1, branch = 0.5)
+text(arvore, cex = 0.7, xpd = TRUE)
+```
+
+## Conclusões
+
+- Um modelo **simples e interpretável** classifica as `r k.class` variedades com
+  **`r pct(acuracia)` de acurácia**, usando apenas `r length(vars)` medidas.
+- Remover as variáveis redundantes **não prejudicou** o desempenho e deixou o modelo mais
+  estável.
+- O LDA é o modelo recomendado. A árvore de decisão é uma alternativa quando é mais
+  importante explicar as regras do que maximizar a acurácia.
+- **Próximos passos:** incluir medidas de cor e textura e testar modelos não lineares
+  (QDA, *random forest*) focados nos pares mais confundidos.
+
+## Reprodutibilidade
+
+Todo o relatório é gerado a partir do código desta página. Na primeira execução, os
+dados são baixados do [UCI Machine Learning Repository](https://archive.ics.uci.edu/dataset/602/dry+bean+dataset).
+Para gerar o relatório na sua máquina:
+
+```bash
+git clone https://github.com/Gleidson-Stats/dry-bean-classification
+cd dry-bean-classification
+quarto render
+```
+
+Pacotes de R: `MASS`, `caret`, `rpart`, `pROC`, `ggplot2`, `patchwork`, `corrplot`,
+`knitr`, `rmarkdown` e `readxl`. A semente aleatória é fixa (`set.seed(123)`).
+
+## Referências
+
+- KOKLU, M.; OZKAN, I. A. Multiclass classification of dry beans using computer vision
+  and machine learning techniques. *Computers and Electronics in Agriculture*, v. 174,
+  105507, 2020. Dados sob licença CC BY 4.0.
+- LANDIS, J. R.; KOCH, G. G. The measurement of observer agreement for categorical data.
+  *Biometrics*, v. 33, n. 1, p. 159–174, 1977.
+
+---
+
+::: {.callout-note appearance="minimal"}
+**Precisa de uma análise como esta para a sua pesquisa ou empresa?**
+[Fale com a G Soares Analytics](https://gleidson-stats.github.io/contato.html).
+:::
